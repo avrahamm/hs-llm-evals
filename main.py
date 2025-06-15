@@ -4,9 +4,9 @@ import sys
 
 import dotenv
 from langchain_community.docstore.document import Document
-from langchain_core.prompts import PromptTemplate, ChatPromptTemplate
+from langchain_core.prompts import PromptTemplate
 from langchain_core.tools import tool
-from langchain_core.messages import SystemMessage, HumanMessage, ToolMessage
+from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
@@ -15,19 +15,31 @@ from qdrant_client.http.models import Distance, VectorParams
 # ---------------------------
 from langfuse.decorators import observe, langfuse_context
 from langfuse.callback import CallbackHandler
+from langfuse import Langfuse
+from datetime import datetime, timedelta
+
 import uuid
 
 # Load environment variables from .env file
 dotenv.load_dotenv()
 
+# Initialize Langfuse
+langfuse_client = Langfuse(
+    public_key=os.getenv("LANGFUSE_PUBLIC_KEY"),
+    secret_key=os.getenv("LANGFUSE_SECRET_KEY"),
+    host=os.getenv("LANGFUSE_HOST"),
+)
+
 session_name = f"session-{uuid.uuid4().hex[:8]}"
 trace_name = "ai-response"
+user_name = "HyperUser"
 langfuse_handler = CallbackHandler(
     public_key=os.getenv("LANGFUSE_PUBLIC_KEY"),
     secret_key=os.getenv("LANGFUSE_SECRET_KEY"),
     host=os.getenv("LANGFUSE_HOST"),
     trace_name=trace_name,
-    # other params such as trace_name, user_id, version, etc
+    user_id=user_name,
+    # other params such as trace_name, user_id, version, etc.
 )
 
 # Initialize the LLM with OpenAI API credentials (substitute for other models)
@@ -37,7 +49,7 @@ llm = ChatOpenAI(
     api_key=os.getenv("OPENAI_API_KEY")
 )
 
-# Initialize the embeddings model with OpenAI API credentials
+# Initialize the "embeddings" model with OpenAI API credentials
 embeddings_model = OpenAIEmbeddings(
     model="text-embedding-ada-002",
     base_url=os.getenv("OPENAI_BASE_URL"),
@@ -167,7 +179,7 @@ def end_session_tool(session_status: str):
     current conversation
 
     :param
-        session_status (str): Status message indicating the end of session
+        session_status (str): The status message indicating the end of session
         Should always be "exit"
 
     :returns
@@ -182,7 +194,8 @@ def end_session_tool(session_status: str):
     try:
         # update the trace
         langfuse_context.update_current_trace(
-            session_id=session_name
+            session_id=session_name,
+            user_id=user_name,
         )
         # get the current Langfuse handler
         from_context_langfuse_handler = langfuse_context.get_current_langchain_handler()
@@ -229,14 +242,95 @@ def generate_context(llm_tools):
             sys.exit(0)
     return generated_context
 
+
+def calculate_amount_spent(
+        name="main",
+        user_id=None,
+        from_timestamp=None,
+        to_timestamp=None,
+):
+    # Create a filter dictionary with only the parameters that are provided
+    filter_params = {"name": name}
+
+    # Add optional parameters only if they are not None
+    if user_id is not None:
+        filter_params["user_id"] = user_id
+    if from_timestamp is not None:
+        filter_params["from_timestamp"] = from_timestamp
+    if to_timestamp is not None:
+        filter_params["to_timestamp"] = to_timestamp
+
+    traces = langfuse_client.fetch_traces(
+        **filter_params,
+    ).data
+
+    total_spent = 0.000000
+    for trace in traces:
+        # print(f"trace.total_cost = {trace.total_cost}")
+        total_spent += trace.total_cost
+
+    return total_spent
+
+
+def assure_budget(
+        name="main",
+        previous_cost=0,
+        user_id=None,
+        from_timestamp=None,
+        to_timestamp=None,
+):
+    user_overall_budget = 0.001000
+
+    # Current timestamp
+    now_timestamp = datetime.now()
+    if to_timestamp is None:
+        to_timestamp = now_timestamp
+    if from_timestamp is None:
+        # Timestamp for one minute ago
+        from_timestamp = to_timestamp - timedelta(minutes=1)
+
+    # Create a filter dictionary with only the parameters that are provided
+    filter_params = {"name": name}
+
+    # Add optional parameters only if they are not None
+    if user_id is not None:
+        filter_params["user_id"] = user_id
+    if to_timestamp is not None:
+        to_timestamp = now_timestamp
+        filter_params["to_timestamp"] = to_timestamp
+    if from_timestamp is not None:
+        from_timestamp = to_timestamp - timedelta(minutes=1)
+        filter_params["from_timestamp"] = from_timestamp
+
+    current_spent = calculate_amount_spent(
+        **filter_params,
+    )
+
+    current_cost = previous_cost
+    if current_spent > 0:
+        current_cost = previous_cost + current_spent
+
+    if current_cost > user_overall_budget:
+        print(f"Unfortunately, you've exceeded your current usage."
+              f" Please try again later.")
+        end_session_tool.invoke({"session_status": "exit"})
+
+    return current_cost
+
 # ---------------------------
 # Main Conversation Loop
 # ---------------------------
 @observe
 def main():
+    previous_cost = 0
+    current_cost = assure_budget()
+    if current_cost > previous_cost:
+        print(f"Your usage so far: {current_cost}")
+
     # update the trace
     langfuse_context.update_current_trace(
-        session_id=session_name
+        session_id=session_name,
+        user_id=user_name
     )
     # get the current Langfuse handler
     from_context_langfuse_handler = langfuse_context.get_current_langchain_handler()
@@ -308,6 +402,14 @@ def main():
             )
             conversation.append({"role": "assistant", "content": response.content})
             print(f"System: {response.content}")
+
+            previous_cost = current_cost
+            current_cost = assure_budget(
+                name="main",
+                previous_cost=previous_cost,
+            )
+            if current_cost > previous_cost:
+                print(f"Your usage so far: {current_cost}")
 
     except KeyboardInterrupt:
         end_session_tool.invoke({"session_status": "exit"})
