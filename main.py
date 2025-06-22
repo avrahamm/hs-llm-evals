@@ -1,10 +1,11 @@
 import json
-import os
+import os, time
 import sys
 
 import dotenv
 from langchain_community.docstore.document import Document
-from langchain_core.prompts import PromptTemplate
+from langchain_core.prompts import PromptTemplate, ChatPromptTemplate
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
@@ -171,6 +172,26 @@ def smartphone_info_tool(model: str) -> str:
         print(f"Error during smartphone information retrieval for model {model}: {e}")
         return f"Error during smartphone information retrieval: {e}"
 
+# @observe
+def get_langfuse_prompt(prompt_name, **variables):
+    langfuse_prompt = langfuse_client.get_prompt(
+        prompt_name,
+    )
+    langfuse_prompt.metadata={"langfuse_prompt": langfuse_prompt}
+    # Get production prompt
+    prompt = ChatPromptTemplate.from_messages(
+        langfuse_prompt.get_langchain_prompt(),
+    )
+    prompt = prompt.format(
+        **variables,
+        # user_id=user_id,
+        # chat_history="chat_history_value",
+        # user_input="user_input_value"
+    )
+
+    return prompt
+
+
 @tool("EndSession")
 def end_session_tool(session_status: str):
     """
@@ -186,9 +207,9 @@ def end_session_tool(session_status: str):
         Exits the system after printing the goodbye message.
     """
 
-    prompt = (
-        "You are an AI assistant specialized in answering questions about smartphone features and comparisons. "
-        "Provide a polite goodbye message and also thank the user for their feedback."
+    prompt = get_langfuse_prompt(
+        prompt_name="goodbye-prompt",
+        user_id=user_name,
     )
 
     try:
@@ -199,10 +220,10 @@ def end_session_tool(session_status: str):
         )
         # get the current Langfuse handler
         from_context_langfuse_handler = langfuse_context.get_current_langchain_handler()
-        config = {
-            "callbacks": [from_context_langfuse_handler],
-            "run_name": "goodbye",
-        }
+        config = RunnableConfig(
+            callbacks=[from_context_langfuse_handler],
+            run_name="goodbye",
+        )
         goodbye_message = llm.invoke(
             prompt,
             config=config,
@@ -319,6 +340,7 @@ def assure_budget(
 
 # ---------------------------
 # Main Conversation Loop
+# Stage 2 solution after tests were revised.
 # ---------------------------
 @observe
 def main():
@@ -343,24 +365,30 @@ def main():
     # Bind the tools to the language model instance
     llm_with_tools = llm.bind_tools(tools)
 
-    system_prompt = SystemMessage(
-        "You are an expert AI assistant dedicated to helping customers choose the best smartphone from our product catalog. \n"
-        "Your sole focus is to provide detailed information about smartphone features and perform comparisons. \n"
-        "DO NOT assist with ordering, returns, or general customer support. \n"
-        "If a query does not pertain to smartphone features or comparisons, respond that you CANNOT help with that request. \n"
-        "When chatting, engage with the user but ensure you only use the smartphone info tool to retrieve specifications from our catalog. \n"
-        "NEVER guess or assume a smartphone model based on internal knowledge; always clarify which model the user is referring to. \n\n"
-        "Your analysis should always be simple and never exceed 100 words. "
-        "When recommending a smartphone, the most important features are: \n"
-        " - performance \n -display quality \n -battery life \n -camera capabilities\n"
-        " - any special functionalities (e.g., 5G support, fast charging, expandable storage). "
-        "Explain how these features translate into real-life benefits for the user, rather than simply listing technical specifications. \n"
-        "Clearly state why this phone is a good option, considering these features, but always clarify with the user on what they are looking for. \n"
-        "Remember you can check if a product is in stock using context but you can NEVER help with queries related to ordering, support, or others. "
-        "You can only assist with smartphone recommendations and comparisons ONLY!"
+    context_langfuse_prompt = langfuse_client.get_prompt(
+        name="context-prompt",
     )
-
+    context_langfuse_prompt.metadata={
+        "langfuse_prompt": context_langfuse_prompt
+    }
+    context_langchain_prompt = context_langfuse_prompt.get_langchain_prompt()
+    context_chat_langchain_prompt = ChatPromptTemplate.from_messages(
+        context_langchain_prompt,
+    )
+    context_system_message = context_langchain_prompt[0][1]
+    system_prompt = SystemMessage(context_system_message)
     conversation = [{"role": "system", "content": system_prompt.content}]  # Initialize conversation with system prompt
+
+    review_langfuse_prompt = langfuse_client.get_prompt(
+        name="review-prompt",
+    )
+    review_langfuse_prompt.metadata={
+        "langfuse_prompt": review_langfuse_prompt,
+    }
+    review_langchain_prompt = review_langfuse_prompt.get_langchain_prompt()
+    review_chat_langchain_prompt = ChatPromptTemplate.from_messages(
+        review_langchain_prompt,
+    )
 
     try:
         print("Welcome to the Smartphone Assistant! I can help you with smartphone features and comparisons.")
@@ -372,33 +400,27 @@ def main():
             for message in conversation:
                 chat_history += f"{message['role']}: {message['content']}\n"
 
-            prompt = PromptTemplate.from_template(
-                f"{chat_history}\n\n"
-                f"You have been asked: {user_input}"
-            )
-
+            prompt = context_chat_langchain_prompt
             # Append the user's query to the chat history
             conversation.append({"role": "user", "content": HumanMessage(user_input).content})
 
             chain = prompt | llm_with_tools | generate_context
 
-            config["run_name"] = "context"
-            context = chain.invoke(
-                {"chat_history": chat_history, "user_input": user_input},
-                config=config,
-            )
-
-            final_template = PromptTemplate.from_template(
-                f"Conversation History:\n{chat_history}\n\n"
-                f"User query: {user_input}\n\n"
-                f"Context: {context}\n\n"
-                "Your analysis should always be simple and never exceed 100 words. "
-            )
-
-            config["run_name"] = "final_response"
-            response = llm.invoke(
-                final_template.invoke({"chat_history": chat_history, "user_input": user_input, "context": context}),
-                config=config,
+            # @link:https://langfuse.com/docs/integrations/langchain/example-python
+            final_template = review_chat_langchain_prompt
+            chain2 = final_template | llm
+            config["run_name"] = ["final_response"]
+            response = chain2.invoke(
+                {
+                    "user_id": user_name,
+                    "user_input": user_input,
+                    "chat_history": chat_history,
+                    # "context": context,
+                    "context": chain,
+                },
+                config=RunnableConfig(
+                    run_name="final_response",
+                )
             )
             conversation.append({"role": "assistant", "content": response.content})
             print(f"System: {response.content}")
