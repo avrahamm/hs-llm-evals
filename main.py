@@ -4,10 +4,12 @@ import sys
 
 import dotenv
 from langchain_community.docstore.document import Document
-from langchain_core.prompts import PromptTemplate, ChatPromptTemplate
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+from langchain_redis import RedisChatMessageHistory
+
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
@@ -58,6 +60,7 @@ embeddings_model = OpenAIEmbeddings(
     show_progress_bar=True,
 )
 
+REDIS_URL = "redis://localhost:6380/0"
 
 # ---------------------------
 # Load JSON Data and Build Qdrant Vector Store
@@ -377,8 +380,14 @@ def main():
     )
     context_system_message = context_langchain_prompt[0][1]
     system_prompt = SystemMessage(context_system_message)
-    conversation = [{"role": "system", "content": system_prompt.content}]  # Initialize conversation with system prompt
 
+    chat_history = RedisChatMessageHistory(
+        session_id=session_name,
+        redis_url=REDIS_URL,
+    )
+
+    # to add the system prompt
+    chat_history.add_message(SystemMessage(content=system_prompt.content))
     review_langfuse_prompt = langfuse_client.get_prompt(
         name="review-prompt",
     )
@@ -394,35 +403,29 @@ def main():
         print("Welcome to the Smartphone Assistant! I can help you with smartphone features and comparisons.")
         while True:
             user_input = input("User: ").strip()
+            chat_history.add_message(HumanMessage(content=user_input)) # to add the user's input
+            context_prompt = context_chat_langchain_prompt
 
-            # Format conversation history into a single string for prompt injection
-            chat_history = ""
-            for message in conversation:
-                chat_history += f"{message['role']}: {message['content']}\n"
-
-            prompt = context_chat_langchain_prompt
-            # Append the user's query to the chat history
-            conversation.append({"role": "user", "content": HumanMessage(user_input).content})
-
-            chain = prompt | llm_with_tools | generate_context
+            context_chain = context_prompt | llm_with_tools | generate_context
 
             # @link:https://langfuse.com/docs/integrations/langchain/example-python
-            final_template = review_chat_langchain_prompt
-            chain2 = final_template | llm
+            final_review_template = review_chat_langchain_prompt
+            review_chain2 = final_review_template | llm
             config["run_name"] = ["final_response"]
-            response = chain2.invoke(
+            response = review_chain2.invoke(
                 {
                     "user_id": user_name,
                     "user_input": user_input,
                     "chat_history": chat_history,
                     # "context": context,
-                    "context": chain,
+                    "context": context_chain,
                 },
                 config=RunnableConfig(
                     run_name="final_response",
                 )
             )
-            conversation.append({"role": "assistant", "content": response.content})
+            # to add an AI response
+            chat_history.add_ai_message(AIMessage(content=response.content))
             print(f"System: {response.content}")
 
             previous_cost = current_cost
