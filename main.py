@@ -1,3 +1,13 @@
+"""
+A module for embedding documents, managing a Qdrant vector store, and
+offering AI tools for smartphone data retrieval and session management.
+
+This module provides functionalities to load JSON data,
+embed it into a Qdrant vector store, and integrate this data with tools
+for AI-assisted retrieval of smartphone-related information. Additionally,
+it includes utilities for handling Langfuse prompts and managing user
+sessions with conversational AI models.
+"""
 import json
 import os, time
 import sys
@@ -8,12 +18,15 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+from langchain_core.chat_history import BaseChatMessageHistory
 from langchain_redis import RedisChatMessageHistory
+from langchain_core.runnables.history import RunnableWithMessageHistory
 
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
 from qdrant_client.http.models import Distance, VectorParams
+from langchain_core.messages import trim_messages
 
 # ---------------------------
 from langfuse.decorators import observe, langfuse_context
@@ -341,9 +354,51 @@ def assure_budget(
 
     return current_cost
 
+
+def get_redis_history(session_id: str) -> BaseChatMessageHistory:
+    return RedisChatMessageHistory(session_id, redis_url=REDIS_URL)
+
+
+def get_langchain_prompt_from_langfuse_prompt(
+        langfuse_prompt_name: str,
+        chat_history_variable: str = "chat_history",
+        user_input_variable: str = "user_input"
+) -> ChatPromptTemplate:
+    """ 
+    Get a LangChain ChatPromptTemplate from a 
+    Langfuse prompt with history and user input.
+
+    :param langfuse_prompt_name: Langfuse prompt name
+    :type langfuse_prompt_name: str
+    :param chat_history_variable: Chat history var
+    :type chat_history_variable: str 
+    :param user_input_variable: User input var
+    :type user_input_variable: str
+    :return: ChatPromptTemplate from Langfuse 
+    :rtype: ChatPromptTemplate
+    """
+    langfuse_prompt = langfuse_client.get_prompt(
+        name=langfuse_prompt_name,
+    )
+    langfuse_prompt.metadata={
+        "langfuse_prompt": langfuse_prompt
+    }
+    langchain_prompt = langfuse_prompt.get_langchain_prompt()
+    system_message = langchain_prompt[0][1]
+    user_message = langchain_prompt[1][1]
+    chat_langchain_prompt = ChatPromptTemplate.from_messages(
+        [
+            ("system", system_message),
+            ("user", user_message),
+            MessagesPlaceholder(variable_name=chat_history_variable),
+            ("human", f"{user_input_variable}"),
+        ]
+    )
+    return chat_langchain_prompt
+
+
 # ---------------------------
 # Main Conversation Loop
-# Stage 2 solution after tests were revised.
 # ---------------------------
 @observe
 def main():
@@ -368,35 +423,22 @@ def main():
     # Bind the tools to the language model instance
     llm_with_tools = llm.bind_tools(tools)
 
-    context_langfuse_prompt = langfuse_client.get_prompt(
-        name="context-prompt",
-    )
-    context_langfuse_prompt.metadata={
-        "langfuse_prompt": context_langfuse_prompt
-    }
-    context_langchain_prompt = context_langfuse_prompt.get_langchain_prompt()
-    context_chat_langchain_prompt = ChatPromptTemplate.from_messages(
-        context_langchain_prompt,
-    )
-    context_system_message = context_langchain_prompt[0][1]
-    system_prompt = SystemMessage(context_system_message)
-
     chat_history = RedisChatMessageHistory(
         session_id=session_name,
         redis_url=REDIS_URL,
+        ttl=120,
     )
 
-    # to add the system prompt
-    chat_history.add_message(SystemMessage(content=system_prompt.content))
-    review_langfuse_prompt = langfuse_client.get_prompt(
-        name="review-prompt",
+    context_chat_langchain_prompt = get_langchain_prompt_from_langfuse_prompt(
+        langfuse_prompt_name="context-prompt",
+        chat_history_variable="chat_history",
+        user_input_variable="user_input",
     )
-    review_langfuse_prompt.metadata={
-        "langfuse_prompt": review_langfuse_prompt,
-    }
-    review_langchain_prompt = review_langfuse_prompt.get_langchain_prompt()
-    review_chat_langchain_prompt = ChatPromptTemplate.from_messages(
-        review_langchain_prompt,
+
+    review_chat_langchain_prompt = get_langchain_prompt_from_langfuse_prompt(
+        langfuse_prompt_name="context-prompt",
+        chat_history_variable="chat_history",
+        user_input_variable="user_input",
     )
 
     try:
@@ -404,24 +446,45 @@ def main():
         while True:
             user_input = input("User: ").strip()
             chat_history.add_message(HumanMessage(content=user_input)) # to add the user's input
-            context_prompt = context_chat_langchain_prompt
 
-            context_chain = context_prompt | llm_with_tools | generate_context
+            trimmer = trim_messages(
+                strategy="last", # keep either the last or first messages
+                token_counter=llm, # use your LLM to count tokens or create a special function
+                max_tokens=400, # the maximum number of tokens
+                start_on="human", # the first message type in the trimmed history
+                end_on=("human", "tool"), # the last message type in the trimmed history
+                include_system=True, # always include the system message
+            )
+
+            context_chain_1 = context_chat_langchain_prompt | trimmer | llm_with_tools | generate_context
+            context_chain_1_with_message_history = RunnableWithMessageHistory(
+                context_chain_1,
+                get_redis_history,
+                input_messages_key="user_input",
+                history_messages_key="chat_history"
+            )
 
             # @link:https://langfuse.com/docs/integrations/langchain/example-python
-            final_review_template = review_chat_langchain_prompt
-            review_chain2 = final_review_template | llm
+            review_chain_2 = review_chat_langchain_prompt | llm
+            review_chain_2_message_history = RunnableWithMessageHistory(
+                review_chain_2,
+                get_redis_history,
+                input_messages_key="user_input",
+                history_messages_key="chat_history"
+            )
             config["run_name"] = ["final_response"]
-            response = review_chain2.invoke(
+            response = review_chain_2_message_history.invoke(
                 {
                     "user_id": user_name,
                     "user_input": user_input,
-                    "chat_history": chat_history,
-                    # "context": context,
-                    "context": context_chain,
+                    "context": context_chain_1_with_message_history,
                 },
                 config=RunnableConfig(
                     run_name="final_response",
+                    callbacks=[langfuse_handler],
+                    configurable={
+                        "session_id": session_name,
+                    },
                 )
             )
             # to add an AI response
