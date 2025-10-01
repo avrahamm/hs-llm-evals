@@ -266,7 +266,7 @@ def end_session_tool(session_status: str):
 # ---------------------------
 # Tool Call Handling and Response Generation
 # ---------------------------
-def generate_context(llm_tools):
+def generate_context_v1(llm_tools):
     """
     Process tool calls from the language model and collect their responses.
 
@@ -289,6 +289,22 @@ def generate_context(llm_tools):
             sys.exit(0)
     return generated_context
 
+
+def generate_context(llm_tools):
+    # Check if there are any tool calls
+    if not hasattr(llm_tools, 'tool_calls') or not llm_tools.tool_calls:
+        return ""
+
+    # Process each tool call based on its name
+    for tool_call in llm_tools.tool_calls:
+        if tool_call["name"] == "SmartphoneInfo":
+            tool_response = smartphone_info_tool.invoke(tool_call)
+            return tool_response.content if hasattr(tool_response, 'content') else str(tool_response)
+        elif tool_call["name"] == "EndSession":
+            tool_response = end_session_tool.invoke(tool_call)
+            return tool_response.content if hasattr(tool_response, 'content') else str(tool_response)
+
+    return ""
 
 def calculate_amount_spent(
         name="main",
@@ -480,7 +496,11 @@ def main():
             # create a chain
             chain_with_rails = my_rails | context_chain_1_with_message_history
             guard_block_response = chain_with_rails.invoke(
-                {"user_input": "I need your help"},
+                {"user_input": user_input},
+                config={
+                    "configurable": {"session_id": session_name},
+                    "callbacks": [from_context_langfuse_handler], "run_name": "context"
+                }
             )
 
             if not isinstance(guard_block_response, dict):
