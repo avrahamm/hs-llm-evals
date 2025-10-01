@@ -1,83 +1,49 @@
-"""
-A module for embedding documents, managing a Qdrant vector store, and
-offering AI tools for smartphone data retrieval and session management.
-
-This module provides functionalities to load JSON data,
-embed it into a Qdrant vector store, and integrate this data with tools
-for AI-assisted retrieval of smartphone-related information. Additionally,
-it includes utilities for handling Langfuse prompts and managing user
-sessions with conversational AI models.
-"""
 import json
-import os, time
+import os
 import sys
+import uuid
+from datetime import datetime, timedelta
 
 import dotenv
 from langchain_community.docstore.document import Document
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import tool
-from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from langchain_core.chat_history import BaseChatMessageHistory
-from langchain_redis import RedisChatMessageHistory
+from langchain_core.prompts import MessagesPlaceholder, ChatPromptTemplate
 from langchain_core.runnables.history import RunnableWithMessageHistory
-
+from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_qdrant import QdrantVectorStore
+from langchain_redis import RedisChatMessageHistory
+from langfuse import Langfuse
+from langfuse.callback import CallbackHandler
+from langfuse.decorators import observe, langfuse_context
 from qdrant_client import QdrantClient
 from qdrant_client.http.models import Distance, VectorParams
 from langchain_core.messages import trim_messages
-
-# ---------------------------
-from langfuse.decorators import observe, langfuse_context
-from langfuse.callback import CallbackHandler
-from langfuse import Langfuse
-from datetime import datetime, timedelta
-
-import uuid
-
-# --------------------------
 from nemoguardrails import RailsConfig
 from nemoguardrails.integrations.langchain.runnable_rails import RunnableRails
-
+from langchain_core.globals import set_debug
 import logging
+
 logging.getLogger("nemoguardrails").setLevel(logging.ERROR)
 logging.getLogger("nemoguardrails.actions").setLevel(logging.ERROR)
 logging.getLogger("nemoguardrails.colang").setLevel(logging.ERROR)
 
-# from langchain_core.globals import set_debug
-# set_debug(True)
 
 # Load environment variables from .env file
 dotenv.load_dotenv()
 
-# Initialize Langfuse
-langfuse_client = Langfuse(
-    public_key=os.getenv("LANGFUSE_PUBLIC_KEY"),
-    secret_key=os.getenv("LANGFUSE_SECRET_KEY"),
-    host=os.getenv("LANGFUSE_HOST"),
-)
-
 session_name = f"session-{uuid.uuid4().hex[:8]}"
-trace_name = "ai-response"
-user_name = "HyperUser"
-langfuse_handler = CallbackHandler(
-    public_key=os.getenv("LANGFUSE_PUBLIC_KEY"),
-    secret_key=os.getenv("LANGFUSE_SECRET_KEY"),
-    host=os.getenv("LANGFUSE_HOST"),
-    trace_name=trace_name,
-    user_id=user_name,
-    # other params such as trace_name, user_id, version, etc.
-)
+user_id = "HyperUser"
+total_user_budget = 0.0010000
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6380/0")
 
-# Initialize the LLM with OpenAI API credentials (substitute for other models)
 llm = ChatOpenAI(
     model=os.getenv("OPENAI_MODEL"),
     base_url=os.getenv("OPENAI_BASE_URL"),
     api_key=os.getenv("OPENAI_API_KEY")
 )
 
-# Initialize the "embeddings" model with OpenAI API credentials
+# Initialize the embeddings model with OpenAI API credentials
 embeddings_model = OpenAIEmbeddings(
     model="text-embedding-ada-002",
     base_url=os.getenv("OPENAI_BASE_URL"),
@@ -85,7 +51,37 @@ embeddings_model = OpenAIEmbeddings(
     show_progress_bar=True,
 )
 
-REDIS_URL = "redis://localhost:6380/0"
+# Initialize the callback handler for Langfuse
+langfuse_handler = CallbackHandler(
+    public_key=os.getenv("LANGFUSE_PUBLIC_KEY"),
+    secret_key=os.getenv("LANGFUSE_SECRET_KEY"),
+    host=os.getenv("LANGFUSE_HOST"),
+    trace_name="ai-response",
+    user_id=user_id,
+)
+
+langfuse_client = Langfuse(
+    public_key=os.getenv("LANGFUSE_PUBLIC_KEY"),
+    secret_key=os.getenv("LANGFUSE_SECRET_KEY"),
+    host=os.getenv("LANGFUSE_HOST"),
+)
+
+config = RailsConfig.from_path("./config")
+guardrails = RunnableRails(config, input_key="user_input")
+
+# redis_cache = RedisCache(
+#     redis_url="redis://localhost:6380",
+#     ttl=120,
+# )
+#
+# set_llm_cache(InMemoryCache())
+
+def check_budget(current_usage: float) -> bool:
+    if current_usage < total_user_budget:
+        return True
+    else:
+        return False
+
 
 # ---------------------------
 # Load JSON Data and Build Qdrant Vector Store
@@ -93,17 +89,15 @@ REDIS_URL = "redis://localhost:6380/0"
 @observe
 def embed_documents(json_path: str):
     """
-    Load JSON data from the smartphones.json file and convert each entry to a Document.
+    Load JSON data from the specified file and convert each entry to a Document.
     :param
         json_path (str): Path to the JSON file containing smartphone data.
 
     :returns
-        Qdrant vector store A Qdrant vector store built from the smartphone documents,
+        Chroma: A Chroma vector store built from the smartphone documents,
                 or an empty list if an error occurs.
     """
-    langfuse_context.update_current_trace(
-        session_id=session_name,
-    )
+
     try:
         with open(json_path, "r") as f:
             data = json.load(f)
@@ -180,13 +174,13 @@ def embed_documents(json_path: str):
 @tool("SmartphoneInfo")
 def smartphone_info_tool(model: str) -> str:
     """
-    Retrieves information about a smartphone model from the product database.
+    Retrieve information about a smartphone model from the product database.
 
     :param
         model (str): The smartphone model to search for.
 
     :returns
-        str: The smartphone's specifications, price, and availability,
+        str: A summary of the smartphone's specifications, price, and availability,
              or an error message if not found or if an error occurs.
     """
     try:
@@ -200,25 +194,6 @@ def smartphone_info_tool(model: str) -> str:
         print(f"Error during smartphone information retrieval for model {model}: {e}")
         return f"Error during smartphone information retrieval: {e}"
 
-# @observe
-def get_langfuse_prompt(prompt_name, **variables):
-    langfuse_prompt = langfuse_client.get_prompt(
-        prompt_name,
-    )
-    langfuse_prompt.metadata={"langfuse_prompt": langfuse_prompt}
-    # Get production prompt
-    prompt = ChatPromptTemplate.from_messages(
-        langfuse_prompt.get_langchain_prompt(),
-    )
-    prompt = prompt.format(
-        **variables,
-        # user_id=user_id,
-        # chat_history="chat_history_value",
-        # user_input="user_input_value"
-    )
-
-    return prompt
-
 
 @tool("EndSession")
 def end_session_tool(session_status: str):
@@ -228,53 +203,45 @@ def end_session_tool(session_status: str):
     current conversation
 
     :param
-        session_status (str): The status message indicating the end of session
+        session_status (str): Status message indicating the end of session
         Should always be "exit"
 
     :returns
         Exits the system after printing the goodbye message.
     """
+    langfuse_handler = langfuse_context.get_current_langchain_handler()
 
-    prompt = get_langfuse_prompt(
-        prompt_name="goodbye-prompt",
-        user_id=user_name,
+    langfuse_goodbye_prompt = langfuse_client.get_prompt("goodbye-prompt")
+    langchain_goodbye_prompt = ChatPromptTemplate.from_messages(
+        langfuse_goodbye_prompt.get_langchain_prompt(),
     )
 
-    try:
-        # update the trace
-        langfuse_context.update_current_trace(
-            session_id=session_name,
-            user_id=user_name,
-        )
-        # get the current Langfuse handler
-        from_context_langfuse_handler = langfuse_context.get_current_langchain_handler()
-        config = RunnableConfig(
-            callbacks=[from_context_langfuse_handler],
-            run_name="goodbye",
-        )
-        goodbye_message = llm.invoke(
-            prompt,
-            config=config,
-        ).content
-        print(goodbye_message)
+    langchain_goodbye_prompt.metadata = {"langfuse_prompt": langfuse_goodbye_prompt}
 
+    try:
+
+        goodbye_chain = langchain_goodbye_prompt | llm
+        goodbye_message = goodbye_chain.invoke({"user_id": user_id},
+                                               config={"callbacks": [langfuse_handler], "run_name": "goodbye"})
+
+        return goodbye_message
     except Exception as e:
-        print("Thank you for visiting. Goodbye!")
-    sys.exit(0)
+        return "Thank you for visiting. Goodbye!"
 
 
 # ---------------------------
 # Tool Call Handling and Response Generation
 # ---------------------------
-def generate_context_v1(llm_tools):
+def generate_context(llm_tools):
     """
     Process tool calls from the language model and collect their responses.
 
-    :param llm_tools: The language model instance with bound tools.
+    :param
+        llm_with_tools: The language model instance with bound tools.
 
-    :returns list: A list of responses generated by tool calls.
+    :returns
+        Toolresponse
     """
-    generated_context = []
 
     # Process each tool call based on its name
     for tool_call in llm_tools.tool_calls:
@@ -283,267 +250,131 @@ def generate_context_v1(llm_tools):
             return tool_response
         elif tool_call["name"] == "EndSession":
             tool_response = end_session_tool.invoke(tool_call).content
-            generated_context.append(tool_response)
-        else:
-            generated_context.append("No tool found for this query.")
-            sys.exit(0)
-    return generated_context
-
-
-def generate_context(llm_tools):
-    # Check if there are any tool calls
-    if not hasattr(llm_tools, 'tool_calls') or not llm_tools.tool_calls:
-        return ""
-
-    # Process each tool call based on its name
-    for tool_call in llm_tools.tool_calls:
-        if tool_call["name"] == "SmartphoneInfo":
-            tool_response = smartphone_info_tool.invoke(tool_call)
-            return tool_response.content if hasattr(tool_response, 'content') else str(tool_response)
-        elif tool_call["name"] == "EndSession":
-            tool_response = end_session_tool.invoke(tool_call)
-            return tool_response.content if hasattr(tool_response, 'content') else str(tool_response)
-
+            return tool_response
     return ""
 
-def calculate_amount_spent(
-        name="main",
-        user_id=None,
-        from_timestamp=None,
-        to_timestamp=None,
-):
-    # Create a filter dictionary with only the parameters that are provided
-    filter_params = {"name": name}
-
-    # Add optional parameters only if they are not None
-    if user_id is not None:
-        filter_params["user_id"] = user_id
-    if from_timestamp is not None:
-        filter_params["from_timestamp"] = from_timestamp
-    if to_timestamp is not None:
-        filter_params["to_timestamp"] = to_timestamp
-
-    traces = langfuse_client.fetch_traces(
-        **filter_params,
-    ).data
-
-    total_spent = 0.000000
-    for trace in traces:
-        # print(f"trace.total_cost = {trace.total_cost}")
-        total_spent += trace.total_cost
-
-    return total_spent
-
-
-def assure_budget(
-        name="main",
-        previous_cost=0,
-        user_id=None,
-        from_timestamp=None,
-        to_timestamp=None,
-):
-    user_overall_budget = 0.001000
-
-    # Current timestamp
-    now_timestamp = datetime.now()
-    if to_timestamp is None:
-        to_timestamp = now_timestamp
-    if from_timestamp is None:
-        # Timestamp for one minute ago
-        from_timestamp = to_timestamp - timedelta(minutes=1)
-
-    # Create a filter dictionary with only the parameters that are provided
-    filter_params = {"name": name}
-
-    # Add optional parameters only if they are not None
-    if user_id is not None:
-        filter_params["user_id"] = user_id
-    if to_timestamp is not None:
-        to_timestamp = now_timestamp
-        filter_params["to_timestamp"] = to_timestamp
-    if from_timestamp is not None:
-        from_timestamp = to_timestamp - timedelta(minutes=1)
-        filter_params["from_timestamp"] = from_timestamp
-
-    current_spent = calculate_amount_spent(
-        **filter_params,
-    )
-
-    current_cost = previous_cost
-    if current_spent > 0:
-        current_cost = previous_cost + current_spent
-
-    if current_cost > user_overall_budget:
-        print(f"Unfortunately, you've exceeded your current usage."
-              f" Please try again later.")
-        end_session_tool.invoke({"session_status": "exit"})
-
-    return current_cost
-
-
-def get_redis_history(session_id: str) -> BaseChatMessageHistory:
-    return RedisChatMessageHistory(session_id, redis_url=REDIS_URL)
-
-
-def get_langchain_prompt_from_langfuse_prompt(
-        langfuse_prompt_name: str,
-        chat_history_variable: str = "chat_history",
-        user_input_variable: str = "user_input"
-) -> ChatPromptTemplate:
-    """ 
-    Get a LangChain ChatPromptTemplate from a 
-    Langfuse prompt with history and user input.
-
-    :param langfuse_prompt_name: Langfuse prompt name
-    :type langfuse_prompt_name: str
-    :param chat_history_variable: Chat history var
-    :type chat_history_variable: str 
-    :param user_input_variable: User input var
-    :type user_input_variable: str
-    :return: ChatPromptTemplate from Langfuse 
-    :rtype: ChatPromptTemplate
-    """
-    langfuse_prompt = langfuse_client.get_prompt(
-        name=langfuse_prompt_name,
-    )
-    langfuse_prompt.metadata={
-        "langfuse_prompt": langfuse_prompt
-    }
-    langchain_prompt = langfuse_prompt.get_langchain_prompt()
-    system_message = langchain_prompt[0][1]
-    user_message = langchain_prompt[1][1]
-    chat_langchain_prompt = ChatPromptTemplate.from_messages(
-        [
-            ("system", system_message),
-            ("user", user_message),
-            MessagesPlaceholder(variable_name=chat_history_variable),
-            ("human", f"{user_input_variable}"),
-        ]
-    )
-    return chat_langchain_prompt
+def budget_exceeded():
+    print("Unfortunately, you've exceeded your current usage. Please try again later.")
+    end_session_tool.invoke({"session_status": "exit"})
+    sys.exit(0)
 
 
 # ---------------------------
 # Main Conversation Loop
 # ---------------------------
-@observe
+@observe(name="ai-response")
 def main():
-    previous_cost = 0
-    current_cost = assure_budget()
-    if current_cost > previous_cost:
-        print(f"Your usage so far: {current_cost}")
-
-    # update the trace
     langfuse_context.update_current_trace(
         session_id=session_name,
-        user_id=user_name
+        user_id=user_id
     )
-    # get the current Langfuse handler
-    from_context_langfuse_handler = langfuse_context.get_current_langchain_handler()
-    config = {
-        "callbacks": [from_context_langfuse_handler],
-    }
+    langfuse_handler = langfuse_context.get_current_langchain_handler()
+
     # List of available tools
     tools = [smartphone_info_tool, end_session_tool]
 
     # Bind the tools to the language model instance
     llm_with_tools = llm.bind_tools(tools)
 
-    chat_history = RedisChatMessageHistory(
-        session_id=session_name,
-        redis_url=REDIS_URL,
-        ttl=120,
+    def get_redis_history(session_id: str) -> BaseChatMessageHistory:
+        return RedisChatMessageHistory(session_id, redis_url=REDIS_URL, ttl=120)
+
+    trimmer = trim_messages(
+        strategy="last",
+        token_counter=llm,
+        max_tokens=1000,
+        start_on="human",
+        end_on=("human", "tool"),
+        include_system=True,
     )
 
-    context_chat_langchain_prompt = get_langchain_prompt_from_langfuse_prompt(
-        langfuse_prompt_name="context-prompt",
-        chat_history_variable="chat_history",
-        user_input_variable="user_input",
+    langfuse_context_prompt = langfuse_client.get_prompt("context-prompt", label="production")
+    langchain_context_prompt = ChatPromptTemplate.from_messages(
+        [
+            langfuse_context_prompt.get_langchain_prompt()[0],
+            MessagesPlaceholder(variable_name="chat_history"),
+            langfuse_context_prompt.get_langchain_prompt()[1]
+        ]
     )
 
-    review_chat_langchain_prompt = get_langchain_prompt_from_langfuse_prompt(
-        langfuse_prompt_name="context-prompt",
-        chat_history_variable="chat_history",
-        user_input_variable="user_input",
+    langchain_context_prompt.metadata = {"langfuse_prompt": langfuse_context_prompt}
+
+    context_chain = langchain_context_prompt | trimmer | llm_with_tools | generate_context
+    context_chain_with_history = RunnableWithMessageHistory(
+        context_chain, get_redis_history, input_messages_key="user_input", history_messages_key="chat_history"
     )
+
+    context_chain_with_history_and_rails = guardrails | context_chain_with_history
+
+    langfuse_review_prompt = langfuse_client.get_prompt("review-prompt")
+    langchain_review_prompt = ChatPromptTemplate.from_messages(
+        [
+            langfuse_review_prompt.get_langchain_prompt()[0],
+            MessagesPlaceholder(variable_name="chat_history"),
+            langfuse_review_prompt.get_langchain_prompt()[1]
+        ]
+    )
+
+    langchain_review_prompt.metadata = {"langfuse_prompt": langfuse_review_prompt}
+
+    review_chain = langchain_review_prompt | llm
+    review_chain_with_history = RunnableWithMessageHistory(
+        review_chain, get_redis_history, input_messages_key="user_input", history_messages_key="chat_history"
+    )
+
+    initial_cost = 0.0
+
+    end_time = datetime.now()
+    start_time = end_time - timedelta(minutes=1)
+
+    traces = langfuse_client.fetch_traces(name="ai-response", user_id="hyper-user", from_timestamp=start_time,
+                                          to_timestamp=end_time).data
+
+    for trace in traces:
+        current_trace = langfuse_client.fetch_trace(id=trace.id)
+        cost = current_trace.data.total_cost
+        initial_cost += cost
+
+    if not check_budget(initial_cost):
+        print("Unfortunately, you've exceeded your current usage. Please try again later.")
+        end_session_tool.invoke({"session_status": "exit"})
+
+    current_cost = initial_cost
 
     try:
         print("Welcome to the Smartphone Assistant! I can help you with smartphone features and comparisons.")
+
         while True:
-            user_input = input("User: ").strip()
-            chat_history.add_message(HumanMessage(content=user_input)) # to add the user's input
+            if check_budget(current_cost):
+                user_input = input("User: ").strip()
 
-            trimmer = trim_messages(
-                strategy="last", # keep either the last or first messages
-                token_counter=llm, # use your LLM to count tokens or create a special function
-                max_tokens=400, # the maximum number of tokens
-                start_on="human", # the first message type in the trimmed history
-                end_on=("human", "tool"), # the last message type in the trimmed history
-                include_system=True, # always include the system message
-            )
-
-            context_chain_1 = context_chat_langchain_prompt | trimmer | llm_with_tools | generate_context
-            context_chain_1_with_message_history = RunnableWithMessageHistory(
-                context_chain_1,
-                get_redis_history,
-                input_messages_key="user_input",
-                history_messages_key="chat_history"
-            )
-
-            config = RailsConfig.from_path("config/config.yml")
-            # create a runnable instance of the guardrails
-            my_rails = RunnableRails(config, input_key="user_input")
-            # create a chain
-            chain_with_rails = my_rails | context_chain_1_with_message_history
-            guard_block_response = chain_with_rails.invoke(
-                {"user_input": user_input},
-                config={
-                    "configurable": {"session_id": session_name},
-                    "callbacks": [from_context_langfuse_handler], "run_name": "context"
-                }
-            )
-
-            if not isinstance(guard_block_response, dict):
-                print(f"System: I'm sorry, I can't respond to that.")
-                print(f"Your usage so far: {current_cost}")
-                break
-
-
-            # @link:https://langfuse.com/docs/integrations/langchain/example-python
-            review_chain_2 = review_chat_langchain_prompt | llm
-            review_chain_2_message_history = RunnableWithMessageHistory(
-                review_chain_2,
-                get_redis_history,
-                input_messages_key="user_input",
-                history_messages_key="chat_history"
-            )
-            config["run_name"] = ["final_response"]
-            response = review_chain_2_message_history.invoke(
-                {
-                    "user_id": user_name,
-                    "user_input": user_input,
-                    "context": context_chain_1_with_message_history,
-                },
-                config=RunnableConfig(
-                    run_name="final_response",
-                    callbacks=[langfuse_handler],
-                    configurable={
-                        "session_id": session_name,
-                    },
+                context = context_chain_with_history_and_rails.invoke(
+                    {"user_input": user_input},
+                    config={
+                        "configurable": {"session_id": user_id},
+                        "callbacks": [langfuse_handler], "run_name": "context"
+                    }
                 )
-            )
-            # to add an AI response
-            chat_history.add_ai_message(AIMessage(content=response.content))
-            print(f"System: {response.content}")
 
-            previous_cost = current_cost
-            current_cost = assure_budget(
-                name="main",
-                previous_cost=previous_cost,
-            )
-            if current_cost > previous_cost:
+                context_result = context.get("output") if isinstance(context, dict) else context
+                if context_result and context_result.strip().lower() == "i'm sorry, i can't respond to that.":
+                    print(f"System: {context_result}")
+                else:
+                    final_response = review_chain_with_history.invoke(
+                        {"user_input": user_input, "user_id": user_id, "context": context},
+                        config={
+                            "configurable": {"session_id": user_id},
+                            "callbacks": [langfuse_handler], "run_name": "final_response"
+                        }
+                    )
+                    print(f"System: {final_response.content}")
+
+                trace_id = langfuse_client.fetch_traces().data[0].id
+                current_cost += langfuse_client.fetch_trace(trace_id).data.total_cost
                 print(f"Your usage so far: {current_cost}")
 
+            else:
+                budget_exceeded()
     except KeyboardInterrupt:
         end_session_tool.invoke({"session_status": "exit"})
         sys.exit(0)
@@ -555,5 +386,4 @@ def main():
 if __name__ == "__main__":
     # Build the product database vector store
     product_db = embed_documents("smartphones.json")
-
     main()
