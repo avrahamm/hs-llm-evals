@@ -1,3 +1,23 @@
+"""
+A module for embedding documents, managing a Qdrant vector store, and
+offering AI tools for smartphone data retrieval and session management.
+
+This module provides functionalities to load JSON data,
+embed it into a Qdrant vector store, and integrate this data with tools
+for AI-assisted retrieval of smartphone-related information. Additionally,
+it includes utilities for handling Langfuse prompts and managing user
+sessions with conversational AI models.
+
+To run on local machine:
+cd langfuse
+sudo systemctl stop redis postgresql
+docker compose up
+cd <task-dir>
+docker start hyper-redis
+docker start hyper-llm-evals-qdrant-db
+python main.py
+"""
+
 import json
 import os
 import sys
